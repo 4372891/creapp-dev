@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
+import { getAiSource } from '@/lib/aiSource'
 
 // ── The single landing spot after signing in ──
 //
@@ -72,7 +73,7 @@ export default function StartPage() {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ name: makeProjectName(prompt), initialPrompt: prompt }),
+        body: JSON.stringify({ name: makeProjectName(prompt), initialPrompt: prompt, aiSource: getAiSource() }),
       })
       const data = await res.json().catch(() => ({}))
 
