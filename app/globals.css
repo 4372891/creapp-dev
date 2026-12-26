@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #1a1a1a;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.gradient-bg {
+  background: linear-gradient(165deg, #fdf6f0 0%, #f0e4f7 40%, #dce8fb 70%, #f0e4f7 100%);
+}
+
+.input-card {
+  background: rgba(255, 255, 252, 0.85);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 2px 20px rgba(0, 0, 0, 0.04);
+}
+
+.chip {
+  background: rgba(255, 255, 255, 0.6);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  transition: background 0.15s ease;
+}
+
+.chip:hover {
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.btn-dark {
+  background: #1a1a1a;
+  color: #ffffff;
+  transition: opacity 0.15s ease;
+}
+
+.btn-dark:hover {
+  opacity: 0.85;
+}
+
+.modal-overlay {
+  background: rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(4px);
+}
+
+.modal-card {
+  background: #ffffff;
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.12);
+}
+
+.auth-btn {
+  border: 1px solid #e5e5e5;
+  transition: background 0.15s ease;
+}
+
+.auth-btn:hover {
+  background: #f9f9f9;
+}
+
+/* Homepage palette, deepened so it stays readable as text on white.
+   The raw gradient-bg stops are far too pale for type. */
+.brand-gradient-text {
+  background: linear-gradient(100deg, #c97a52 0%, #9455bd 45%, #4179c9 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.brand-dot {
+  background: linear-gradient(135deg, #9455bd, #4179c9);
+}
+
+/* Gentle attention pulse for the primary Edit action. Subtle — a soft ring
+   that breathes, not a flash. Respects reduced-motion. */
+@keyframes editCtaPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0); }
+  50%      { box-shadow: 0 0 0 4px rgba(79, 70, 229, 0.22); }
+}
+.edit-cta-pulse { animation: editCtaPulse 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .edit-cta-pulse { animation: none; }
+}
