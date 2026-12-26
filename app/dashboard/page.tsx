@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { PLAN, CREDIT_PACKS, canCreateProject, isPaidPlan, canBuyCredits } from '@/lib/pricing'
 import { fireGoogleAdsConversion } from '@/lib/google-ads'
+import { getAiSource, setAiSource } from '@/lib/aiSource'
 
 interface Project {
   id: string
@@ -51,6 +52,9 @@ export default function Dashboard() {
   const [creating, setCreating] = useState(false)
   const [subLoaded, setSubLoaded] = useState(false)
   const [showUpgrade, setShowUpgrade] = useState(false)
+  // Sites built on the visitor's own AI (TensorPass AI Connect) need no credits.
+  const [ownAi, setOwnAi] = useState(false)
+  useEffect(() => { setOwnAi(getAiSource() === 'own') }, [])
   const [userPlan, setUserPlan] = useState('free')
 
   // Buying credits from the dashboard.
@@ -71,7 +75,7 @@ export default function Dashboard() {
   // starts at 0, so gating on it directly showed a padlock to everyone for the
   // first moment of every page load — and permanently if the lookup failed.
   // The server enforces the real rule, so guessing generously here is safe.
-  const mayCreate = isAdmin || !subLoaded || canCreateProject(userPlan, credits)
+  const mayCreate = isAdmin || !subLoaded || ownAi || canCreateProject(userPlan, credits)
   const unreadCount = submissions.filter(s => !s.read).length
 
   useEffect(() => {
@@ -297,7 +301,7 @@ export default function Dashboard() {
     await supabase.from('form_submissions').delete().eq('id', subId)
   }
 
-  async function createProject(initialPrompt?: string) {
+  async function createProject(initialPrompt?: string, aiSource = getAiSource()) {
     if (creating) return
     setCreating(true)
     try {
@@ -311,6 +315,7 @@ export default function Dashboard() {
         body: JSON.stringify({
           name: initialPrompt ? makeProjectName(initialPrompt) : 'Untitled project',
           initialPrompt,
+          aiSource,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -601,6 +606,12 @@ export default function Dashboard() {
               className="block w-full py-3 rounded-xl text-sm font-medium bg-gray-900 text-white hover:bg-gray-800 text-center">
               See {PLAN.name} — ${PLAN.price}/mo
             </Link>
+            {/* The free alternative: build on the visitor's own AI account. */}
+            <button onClick={() => { setAiSource('own'); setOwnAi(true); setShowUpgrade(false); createProject(undefined, 'own') }}
+              className="block w-full py-3 rounded-xl text-sm font-medium border border-gray-200 text-gray-900 hover:bg-gray-50 text-center mt-2">
+              Or build with your own AI, free
+            </button>
+            <p className="text-[11px] text-gray-400 text-center mt-1.5">Uses your ChatGPT, Claude, Gemini or other AI account through TensorPass AI Connect.</p>
             <button onClick={() => setShowUpgrade(false)}
               className="w-full text-center text-sm text-gray-400 mt-3 hover:text-gray-600">Maybe later</button>
           </div>
