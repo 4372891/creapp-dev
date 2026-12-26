@@ -28,15 +28,18 @@ export async function GET(req: NextRequest) {
 }
 
 /** Create a project. Free accounts get one page in total, so a new project is
- *  only allowed while they can still pay for the page it would generate. */
+ *  only allowed while they can still pay for the page it would generate —
+ *  unless it will be built on the visitor's own AI. */
 export async function POST(req: NextRequest) {
   try {
     const user = await getAuthedUser(req)
     if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
 
-    const { name, initialPrompt } = await req.json()
+    const { name, initialPrompt, aiSource } = await req.json()
 
-    if (!user.isAdmin) {
+    // A site built on the visitor's own AI (TensorPass AI Connect) costs
+    // Creapp no AI credits, so it does not need any to start.
+    if (!user.isAdmin && aiSource !== 'own') {
       // A brand-new user has no subscriptions row yet — it is created lazily.
       // Reading the row directly and treating "missing" as zero credits
       // paywalled every new signup before their first free page.
