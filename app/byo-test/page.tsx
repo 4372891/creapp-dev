@@ -8,7 +8,14 @@
 // It answers the open questions before the real feature is built:
 //   1. Which account and model actually answer (the wallet picks the model).
 //   2. How long a page can get, and whether it finishes on its own.
-//   3. Whether "continue a cut-off page" (assistant prefill) works.
+//   3. Whether a page can be built in short rounds that auto-continue.
+//
+// Why rounds: Claude 4.6+ rejects "prefill" (finishing a partial reply), and
+// AI Wallet in Firefox stops an answer after ~31 s. So the page is built in
+// short rounds: each round sends the page so far as Claude's earlier reply,
+// plus a user message asking it to continue. A cut-off round (token limit or
+// wallet stop) loses nothing: the next round carries on from its last
+// character.
 
 import { useEffect, useRef, useState } from 'react'
 import Anthropic from '@anthropic-ai/sdk'
@@ -32,6 +39,43 @@ Rules:
 
 const DEFAULT_DESCRIPTION =
   'Luna Bakery, a small family bakery that bakes sourdough bread, croissants and custom birthday cakes every morning.'
+
+// Each round asks for at most this many tokens, so it normally ends well
+// before the ~31 s at which the Firefox wallet stops an answer.
+const ROUND_TOKENS = 2500
+const MAX_ROUNDS = 15
+const MAX_EMPTY_FAILURES = 3
+
+const CONTINUE_PROMPT =
+  'Your previous reply was cut off before the end. Continue the HTML exactly where it stopped. ' +
+  'Output ONLY the remaining part, starting with the very next character after where you stopped. ' +
+  'Do not repeat anything already written, do not start over, no explanations, no backticks.'
+
+function isCompleteHtml(text: string): boolean {
+  return /<\/html>\s*$/i.test(text.trim())
+}
+
+/** Joins a continuation onto the page so far, dropping a stray code fence
+ *  and any part the model repeated from the end of the previous round. */
+function joinParts(full: string, next: string): string {
+  const cleaned = next.replace(/^\s*```(?:html)?\s*\n?/i, '')
+  if (!full) return cleaned
+  const max = Math.min(400, full.length, cleaned.length)
+  for (let k = max; k >= 20; k--) {
+    if (full.endsWith(cleaned.slice(0, k))) return full + cleaned.slice(k)
+  }
+  return full + cleaned
+}
+
+/** Keeps only <!DOCTYPE ...> ... </html>, like extractHtml in lib/claude.ts. */
+function extractHtml(raw: string): string {
+  let text = raw.replace(/^\s*```(?:html)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim()
+  const start = text.indexOf('<!DOCTYPE')
+  if (start > 0) text = text.slice(start)
+  const end = text.toLowerCase().lastIndexOf('</html>')
+  if (end !== -1) text = text.slice(0, end + '</html>'.length)
+  return text
+}
 
 type Line = { t: number; text: string }
 
@@ -122,55 +166,76 @@ export default function ByoTestPage() {
     }
   }
 
-  // ── Test 2: does "continue where you stopped" (prefill) work? ──
-  async function runContinue() {
+  // ── Test 2: build the page in short rounds that auto-continue ──
+  async function runRounds() {
     setBusy(true)
+    setHtml('')
+    setChars(0)
     setLog([])
     startRef.current = Date.now()
     const ctrl = new AbortController()
     abortRef.current = ctrl
-    note('TEST 2: continue a cut-off page (assistant prefill)')
+    note(`TEST 2: build in rounds of up to ${ROUND_TOKENS} tokens, auto-continue`)
+    const user = { role: 'user' as const, content: `Build the home page for: ${description}` }
+    let full = ''
+    let emptyFailures = 0
     try {
       const ai = anthropic()
-      const user = { role: 'user' as const, content: `Build the home page for: ${description}` }
+      for (let round = 1; round <= MAX_ROUNDS; round++) {
+        const messages: Anthropic.MessageParam[] = full
+          ? [
+              user,
+              // The page so far, as Claude's earlier reply (not a prefill: a user message follows).
+              { role: 'assistant', content: full.replace(/\s+$/, '') },
+              { role: 'user', content: CONTINUE_PROMPT },
+            ]
+          : [user]
 
-      // Step A: ask for a deliberately short answer so it gets cut off.
-      const partMsg = await ai.messages.stream(
-        { model: 'claude-sonnet-5', max_tokens: 600, system: SYSTEM, messages: [user] },
-        { signal: ctrl.signal }
-      ).finalMessage()
-      const part = partMsg.content
-        .map((b) => (b.type === 'text' ? b.text : ''))
-        .join('')
-        .replace(/\s+$/, '')
-      note(`A) model: ${partMsg.model} · stop_reason: ${partMsg.stop_reason} · ${part.length} characters`)
-      if (partMsg.stop_reason !== 'max_tokens') {
-        note('A) the account ignored the 600-token limit, so the answer was not cut off (that is fine: it means long pages finish in one go on this account)')
+        let chunk = ''
+        let stop = ''
+        const roundStart = Date.now()
+        try {
+          const stream = ai.messages.stream(
+            { model: 'claude-sonnet-5', max_tokens: ROUND_TOKENS, system: SYSTEM, messages },
+            { signal: ctrl.signal }
+          )
+          stream.on('text', (delta) => {
+            chunk += delta
+            setChars(full.length + chunk.length)
+          })
+          const msg = await stream.finalMessage()
+          stop = msg.stop_reason ?? 'unknown'
+          if (round === 1) note(`model reported: ${msg.model}`)
+        } catch (err) {
+          if (ctrl.signal.aborted) throw err
+          stop = `interrupted (${errorText(err)})`
+        }
+
+        full = joinParts(full, chunk)
+        const secs = Math.round((Date.now() - roundStart) / 100) / 10
+        note(`round ${round}: +${chunk.length} characters in ${secs}s (total ${full.length}) · ${stop}`)
+
+        if (isCompleteHtml(full)) {
+          note(`DONE in ${round} round(s): ${full.length} characters, page ends with </html>`)
+          break
+        }
+        if (!chunk) {
+          emptyFailures++
+          if (emptyFailures >= MAX_EMPTY_FAILURES) {
+            note(`STOPPED: ${MAX_EMPTY_FAILURES} rounds in a row brought no text`)
+            break
+          }
+        } else {
+          emptyFailures = 0
+        }
+        if (round === MAX_ROUNDS) note(`STOPPED: reached ${MAX_ROUNDS} rounds without </html>`)
       }
-
-      // Step B: send the cut-off text back as the start of the AI's reply.
-      const contMsg = await ai.messages.stream(
-        {
-          model: 'claude-sonnet-5',
-          max_tokens: 800,
-          system: SYSTEM,
-          messages: [user, { role: 'assistant', content: part }],
-        },
-        { signal: ctrl.signal }
-      ).finalMessage()
-      const cont = contMsg.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
-      const restarted = /^\s*(```|<!DOCTYPE|<html)/i.test(cont)
-      note(`B) stop_reason: ${contMsg.stop_reason} · ${cont.length} characters`)
-      note(`B) last 80 characters of A: ${JSON.stringify(part.slice(-80))}`)
-      note(`B) first 120 characters of B: ${JSON.stringify(cont.slice(0, 120))}`)
-      note(
-        restarted
-          ? 'RESULT: B started over from the top → continuing with prefill does NOT work on this account'
-          : 'RESULT: B picked up where A stopped → continuing with prefill WORKS on this account'
-      )
     } catch (err) {
       note(`FAILED → ${errorText(err)}`)
     } finally {
+      const page = extractHtml(full)
+      note(`final page: ${page.length} characters · complete: ${isCompleteHtml(page) ? 'YES' : 'NO'}`)
+      if (page) setHtml(page)
       setBusy(false)
       abortRef.current = null
     }
@@ -265,9 +330,9 @@ export default function ByoTestPage() {
           <button
             className="rounded-lg border border-gray-300 px-4 py-2 text-sm"
             disabled={!connected || busy}
-            onClick={runContinue}
+            onClick={runRounds}
           >
-            Test 2: continue a cut-off page
+            Test 2: build in rounds (auto-continue)
           </button>
           {busy && (
             <button className="rounded-lg border border-gray-300 px-4 py-2 text-sm" onClick={() => abortRef.current?.abort()}>
