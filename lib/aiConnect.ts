@@ -54,28 +54,6 @@ export function anthropicFor(client: AiConnect): Anthropic {
   return new Anthropic(options)
 }
 
-// ── Which AI builds the site ──
-// 'credits': Creapp's own AI, paid with credits (the original path).
-// 'own': the visitor's own AI account, through AI Connect.
-// Remembered per browser, so the homepage button can choose it before the
-// project exists.
-
-export type AiSource = 'credits' | 'own'
-
-const AI_SOURCE_KEY = 'creapp_ai_source'
-
-export function getAiSource(): AiSource {
-  try {
-    return localStorage.getItem(AI_SOURCE_KEY) === 'own' ? 'own' : 'credits'
-  } catch {
-    return 'credits'
-  }
-}
-
-export function setAiSource(source: AiSource): void {
-  try {
-    localStorage.setItem(AI_SOURCE_KEY, source)
-  } catch {
-    /* storage unavailable — the choice lasts for this page only */
-  }
-}
+// Which AI builds the site ('credits' or 'own') lives in lib/aiSource.ts;
+// re-exported here so the builder has one place to import from.
+export { getAiSource, setAiSource, type AiSource } from './aiSource'
