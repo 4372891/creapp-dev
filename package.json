@@ -11,6 +11,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
     "@supabase/supabase-js": "^2.49.4",
+    "@tensorpass/aiconnect": "^0.1.27",
     "@vercel/speed-insights": "^2.0.0",
     "jszip": "^3.10.1",
     "next": "15.3.6",
