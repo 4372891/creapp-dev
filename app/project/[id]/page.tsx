@@ -5,7 +5,7 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { useRouter, useParams } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { slugify } from '@/lib/publish'
-import { SiteFacts, recipeFor } from '@/lib/recipes'
+import { SiteFacts, SiteType, recipeFor } from '@/lib/recipes'
 import { lintSite, LintFinding } from '@/lib/lintSite'
 import { isSamplePhotoSrc, samplePhotoIndices, samplePhotoLabel } from '@/lib/samplePhotos'
 import { isDeadHref, parseHref, buildHref, describeHref, deadLinkIndices, LINK_KIND_LABELS, LinkKind } from '@/lib/links'
@@ -14,6 +14,9 @@ import { PLAN, CREDIT_PACKS, PAGE_COST, isPaidPlan, canBuyCredits } from '@/lib/
 import { replaceNavFooterInHtml } from '@/lib/navFooter'
 import { fireGoogleAdsConversion } from '@/lib/google-ads'
 import CustomDomain from '@/components/CustomDomain'
+import type Anthropic from '@anthropic-ai/sdk'
+import { useAiConnect, getAiConnect, anthropicFor, getAiSource, setAiSource, type AiSource } from '@/lib/aiConnect'
+import { stylesOwn, planOwn, navFooterOwn, pageOwn, editOwn, ownAiErrorMessage } from '@/lib/ownAi'
 
 
 interface Message { role: 'user' | 'assistant'; content: string }
@@ -598,6 +601,59 @@ export default function ProjectPage() {
   const abortRef = useRef<AbortController | null>(null)
   const pagesRef = useRef<GeneratedPage[]>([])
 
+  // ── Which AI builds this site ──
+  // 'credits': Creapp's own AI on the server, paid with credits.
+  // 'own': the visitor's own AI account, in this browser, through TensorPass
+  // AI Connect (lib/aiConnect.ts + lib/ownAi.ts). No credits are used.
+  // The ref is what the build functions read, so a choice made a moment ago
+  // is seen even by a function from an earlier render.
+  const [aiSource, setAiSourceState] = useState<AiSource>('credits')
+  const aiSourceRef = useRef<AiSource>('credits')
+  const ownMode = aiSource === 'own'
+  const { client: aiClient, state: aiState } = useAiConnect()
+  const aiConnected = aiState.status === 'connected'
+  // An own-AI step that was waiting for the visitor to connect their AI.
+  const pendingOwnActionRef = useRef<(() => void) | null>(null)
+
+  function chooseAiSource(source: AiSource) {
+    aiSourceRef.current = source
+    setAiSourceState(source)
+    setAiSource(source)
+  }
+
+  /** The visitor's AI, or null when it is not connected. Waits up to 3 s
+   *  while AI Connect is still checking, so a wallet that reconnects by
+   *  itself on page load is not mistaken for a missing one. */
+  async function ownAiReady(): Promise<Anthropic | null> {
+    const c = getAiConnect()
+    if (!c) return null
+    for (let i = 0; i < 15 && (c.state.status === 'checking' || c.state.status === 'connecting'); i++) {
+      await new Promise(r => setTimeout(r, 200))
+    }
+    return c.state.status === 'connected' ? anthropicFor(c) : null
+  }
+
+  /** Asks the visitor to connect their AI; `retry` runs by itself once they do. */
+  async function askToConnect(retry: () => void) {
+    pendingOwnActionRef.current = retry
+    setChatOpen(true)
+    await addMsg('assistant', 'To build with your own AI, connect it first with "Connect your AI" at the top of this chat. I\'ll carry on by myself as soon as it\'s connected.')
+  }
+
+  // The visitor just connected: run the step that was waiting for it.
+  useEffect(() => {
+    if (!aiConnected || !pendingOwnActionRef.current) return
+    const run = pendingOwnActionRef.current
+    pendingOwnActionRef.current = null
+    run()
+  }, [aiConnected])
+
+  /** The message to show for a failed step: the AI's own words in own-AI mode. */
+  function errText(error: unknown, fallback: string): string {
+    if (aiSourceRef.current === 'own') return ownAiErrorMessage(error)
+    return error instanceof Error ? error.message : fallback
+  }
+
   // Timer — wall-clock based so background tabs don't freeze it
   const [countdown, setCountdown] = useState(0)
   const countdownRef = useRef<NodeJS.Timeout | null>(null)
@@ -689,6 +745,9 @@ export default function ProjectPage() {
   useEffect(() => {
     if (initialized.current) return
     initialized.current = true
+    const rememberedSource = getAiSource()
+    aiSourceRef.current = rememberedSource
+    setAiSourceState(rememberedSource)
     supabase.auth.getSession().then(async ({ data }) => {
       if (!data.session) { router.push('/'); return }
       setUserEmail(data.session.user.email || '')
@@ -833,6 +892,23 @@ export default function ProjectPage() {
       }
     }
     return { error: lastError }
+  }
+
+  /** One page from whichever AI builds this site. Same result shape as
+   *  callGeneratePage, so the build functions treat both paths alike. */
+  async function generatePageAny(body: { plan: SitePlan | null; pageIndex: number; navHtml: string; footerHtml: string; projectId: string }): Promise<{ html?: string; error?: string }> {
+    if (aiSourceRef.current !== 'own') return callGeneratePage(body)
+    const ai = await ownAiReady()
+    if (!ai || !body.plan) return { error: 'Your AI is not connected anymore. Connect it again at the top of this chat, then try again.' }
+    try {
+      const raw = await pageOwn(ai, body.plan, body.pageIndex, body.navHtml, body.footerHtml, { signal: abortRef.current?.signal })
+      // The server path does this in /api/generate-page: wire the page's
+      // forms to THIS site's inbox.
+      return { html: raw.split('__CREAPP_SITE_ID__').join(String(projectId)) }
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') throw e
+      return { error: ownAiErrorMessage(e) }
+    }
   }
 
   /** Returns null when the balance could not be read. Null means UNKNOWN,
@@ -1047,7 +1123,7 @@ export default function ProjectPage() {
       if (row.name === 'Untitled project') autoNameProject(loaded[0].content)
       // No credits, no style picker. Offering styles for a build the account
       // cannot pay for wastes the user's time and ours.
-      const affordable = admin || (sub ? sub.credits >= PAGE_COST : true)
+      const affordable = admin || aiSourceRef.current === 'own' || (sub ? sub.credits >= PAGE_COST : true)
       if (affordable) fetchStyles(loaded[0].content, loaded)
       else {
         setBuildPhase('idle')
@@ -1062,7 +1138,7 @@ export default function ProjectPage() {
       // offer to rebuild from their original request. The first user message
       // is that request.
       const firstPrompt = loaded.find(m => m.role === 'user')?.content || ''
-      const affordable = admin || (sub ? sub.credits >= PAGE_COST : true)
+      const affordable = admin || aiSourceRef.current === 'own' || (sub ? sub.credits >= PAGE_COST : true)
       setBuildPhase('idle')
       if (firstPrompt && affordable) {
         setRecoverPrompt(firstPrompt)
@@ -1080,16 +1156,23 @@ export default function ProjectPage() {
     setLoading(true); setBuildPhase('picking-style'); setUserPrompt(prompt)
     setProgressMessage('Generating style options...')
     try {
-      const res = await fetch('/api/styles', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ prompt }) })
-      const data = await res.json()
-      if (data.error) throw new Error(data.error)
+      let data
+      if (aiSourceRef.current === 'own') {
+        const ai = await ownAiReady()
+        if (!ai) { setBuildPhase('idle'); await askToConnect(() => fetchStyles(prompt, msgs)); return }
+        data = await stylesOwn(ai, prompt)
+      } else {
+        const res = await fetch('/api/styles', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ prompt }) })
+        data = await res.json()
+        if (data.error) throw new Error(data.error)
+      }
       setStyleOptions(data.styles)
       setOfferedStyles(data.styles || [])
       if (data.siteType) setSiteType(data.siteType)
       if (data.prefill && typeof data.prefill === 'object') setFacts(prev => ({ ...data.prefill, ...prev }))
       await addMsg('assistant', 'Pick a style direction for your site:')
     } catch (error) {
-      await addMsg('assistant', error instanceof Error ? error.message : 'Failed to generate styles')
+      await addMsg('assistant', errText(error, 'Failed to generate styles'))
       setBuildPhase('idle')
     } finally { setLoading(false); setProgressMessage('') }
   }
@@ -1114,8 +1197,10 @@ export default function ProjectPage() {
   async function startBuild(skipFacts: boolean) {
     if (buildInProgress.current) return
 
-    // Credit check BEFORE any API calls
-    if (!isAdmin && credits < 100) { requireUpgrade('credits'); return }
+    // Credit check BEFORE any API calls (own-AI builds use no credits)
+    if (!isAdmin && aiSourceRef.current !== 'own' && credits < 100) { requireUpgrade('credits'); return }
+    const own = aiSourceRef.current === 'own' ? await ownAiReady() : null
+    if (aiSourceRef.current === 'own' && !own) { await askToConnect(() => startBuild(skipFacts)); return }
 
     // Clean the collected facts: trim everything, drop empties.
     const f: SiteFacts = {}
@@ -1136,19 +1221,31 @@ export default function ProjectPage() {
     startCountdown(120) // ~2 minutes per page
 
     try {
-      const planRes = await fetch('/api/plan', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ prompt: userPrompt, chosenStyle, siteType, facts: f, pageSelection: { singlePage, pages: recipeFor(siteType).pageOptions.filter(o => pageSel[o.filename]).map(o => ({ name: o.name, filename: o.filename })) } }), signal: abortRef.current.signal })
-      const planData = await planRes.json()
-      if (planData.error) throw new Error(planData.error)
-      const sitePlan: SitePlan = planData.plan
+      const pageSelection = { singlePage, pages: recipeFor(siteType).pageOptions.filter(o => pageSel[o.filename]).map(o => ({ name: o.name, filename: o.filename })) }
+      let sitePlan: SitePlan
+      if (own) {
+        sitePlan = await planOwn(own, { prompt: userPrompt, chosenStyle: chosenStyle || undefined, siteType: siteType as SiteType, facts: f, pageSelection }, { signal: abortRef.current.signal })
+      } else {
+        const planRes = await fetch('/api/plan', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ prompt: userPrompt, chosenStyle, siteType, facts: f, pageSelection }), signal: abortRef.current.signal })
+        const planData = await planRes.json()
+        if (planData.error) throw new Error(planData.error)
+        sitePlan = planData.plan
+      }
       setPlan(sitePlan)
 
-      const navRes = await fetch('/api/generate-nav-footer', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ plan: sitePlan, userPrompt }), signal: abortRef.current.signal })
-      const navData = await navRes.json()
-      if (navData.error) throw new Error(navData.error)
+      let navData: { navHtml: string; footerHtml: string }
+      if (own) {
+        navData = await navFooterOwn(own, sitePlan, userPrompt, { signal: abortRef.current.signal })
+      } else {
+        const navRes = await fetch('/api/generate-nav-footer', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ plan: sitePlan, userPrompt }), signal: abortRef.current.signal })
+        const navJson = await navRes.json()
+        if (navJson.error) throw new Error(navJson.error)
+        navData = navJson
+      }
       setNavHtml(navData.navHtml); setFooterHtml(navData.footerHtml)
       navHtmlRef.current = navData.navHtml; footerHtmlRef.current = navData.footerHtml
 
-      const pageData = await callGeneratePage({ plan: sitePlan, pageIndex: 0, navHtml: navData.navHtml, footerHtml: navData.footerHtml, projectId })
+      const pageData = await generatePageAny({ plan: sitePlan, pageIndex: 0, navHtml: navData.navHtml, footerHtml: navData.footerHtml, projectId })
       if (pageData.error === 'insufficient_credits') { requireUpgrade('credits'); setBuildPhase('intake'); return }
       if (pageData.error || !pageData.html) throw new Error(pageData.error || 'Generation failed')
 
@@ -1165,7 +1262,7 @@ export default function ProjectPage() {
       setBuildPhase('reviewing'); setShowApprovalButtons(true)
     } catch (error) {
       if ((error as Error).name === 'AbortError') await addMsg('assistant', 'Build stopped.')
-      else await addMsg('assistant', error instanceof Error ? error.message : 'Something went wrong')
+      else await addMsg('assistant', errText(error, 'Something went wrong'))
       setBuildPhase('intake')
     } finally { setLoading(false); stopCountdown(); buildInProgress.current = false; abortRef.current = null }
   }
@@ -1205,8 +1302,9 @@ export default function ProjectPage() {
 
   // ── Build one page (100 credits) ──
   async function buildOnePage(planIndex: number) {
-    if (!isAdmin && credits < 100) { requireUpgrade('credits'); return }
+    if (!isAdmin && aiSourceRef.current !== 'own' && credits < 100) { requireUpgrade('credits'); return }
     if (buildInProgress.current) return
+    if (aiSourceRef.current === 'own' && !(await ownAiReady())) { await askToConnect(() => buildOnePage(planIndex)); return }
     buildInProgress.current = true; setBuildPhase('building'); setLoading(true)
     abortRef.current = new AbortController()
     const pageName = plan!.pages[planIndex].name
@@ -1214,7 +1312,7 @@ export default function ProjectPage() {
     await addMsg('assistant', `Building the ${pageName} page — give me about 2 minutes. Feel free to check other tabs!`)
     startCountdown(120)
     try {
-      const pageData = await callGeneratePage({ plan, pageIndex: planIndex, navHtml: navHtmlRef.current, footerHtml: footerHtmlRef.current, projectId })
+      const pageData = await generatePageAny({ plan, pageIndex: planIndex, navHtml: navHtmlRef.current, footerHtml: footerHtmlRef.current, projectId })
       if (pageData.error === 'insufficient_credits') { requireUpgrade('credits'); setBuildPhase('planning'); return }
       if (pageData.error || !pageData.html) throw new Error(pageData.error || 'Generation failed')
 
@@ -1238,10 +1336,11 @@ export default function ProjectPage() {
   // ── Build all remaining ──
   async function buildAllRemaining() {
     const totalCost = remainingPlanIndices.length * 100
-    if (!isAdmin && credits < totalCost) {
+    if (!isAdmin && aiSourceRef.current !== 'own' && credits < totalCost) {
       if (credits < 100) { requireUpgrade('credits'); return }
     }
     if (buildInProgress.current) return
+    if (aiSourceRef.current === 'own' && !(await ownAiReady())) { await askToConnect(() => buildAllRemaining()); return }
     buildInProgress.current = true; setBuildPhase('building'); setLoading(true)
     abortRef.current = new AbortController()
     await addMsg('user', 'Create all at once')
@@ -1254,7 +1353,7 @@ export default function ProjectPage() {
       for (let i = 0; i < indicesToBuild.length; i++) {
         if (abortRef.current.signal.aborted) break
         const planIdx = indicesToBuild[i]; const page = plan!.pages[planIdx]
-        const pageData = await callGeneratePage({ plan, pageIndex: planIdx, navHtml: navHtmlRef.current, footerHtml: footerHtmlRef.current, projectId })
+        const pageData = await generatePageAny({ plan, pageIndex: planIdx, navHtml: navHtmlRef.current, footerHtml: footerHtmlRef.current, projectId })
         if (pageData.error === 'insufficient_credits') {
           await addMsg('assistant', `Ran out of credits after ${i} pages. Upgrade for more.`)
           requireUpgrade('credits'); break
@@ -1309,8 +1408,11 @@ export default function ProjectPage() {
   async function editCurrentPage(changeRequest: string) {
     setLoading(true); const pageName = pages[activePageIndex].name; setProgressMessage(`Updating ${pageName}...`)
     try {
-      const res = await fetch('/api/chat', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ message: changeRequest, currentPageHtml: pages[activePageIndex].html, plan, projectId }) })
-      const data = await res.json()
+      const own = aiSourceRef.current === 'own' ? await ownAiReady() : null
+      if (aiSourceRef.current === 'own' && !own) { await askToConnect(() => editCurrentPage(changeRequest)); return }
+      const data = own
+        ? { html: (await editOwn(own, pages[activePageIndex].html, changeRequest, plan || undefined)).split('__CREAPP_SITE_ID__').join(String(projectId)), error: undefined as string | undefined }
+        : await (await fetch('/api/chat', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ message: changeRequest, currentPageHtml: pages[activePageIndex].html, plan, projectId }) })).json()
       if (data.error === 'insufficient_credits') { requireUpgrade('credits'); return }
       if (data.error === 'generation_incomplete') throw new Error('That edit came out incomplete, so I discarded it and refunded your credits. Please try asking again.')
       if (data.error) throw new Error(data.error)
@@ -1347,7 +1449,7 @@ export default function ProjectPage() {
       setPages(updated); await saveProgress(updated)
       if (buildPhase === 'reviewing') { await addMsg('assistant', 'Updated! Do you like it now?'); setShowApprovalButtons(true) }
       else { await addMsg('assistant', `Updated "${pageName}".`) }
-    } catch (error) { await addMsg('assistant', error instanceof Error ? error.message : 'Something went wrong') }
+    } catch (error) { await addMsg('assistant', errText(error, 'Something went wrong')) }
     finally { setLoading(false); setProgressMessage('') }
   }
 
@@ -1355,7 +1457,7 @@ export default function ProjectPage() {
     if (!input.trim() || loading) return; const text = input.trim(); setInput('')
     await addMsg('user', text)
     if (buildPhase === 'reviewing' || buildPhase === 'done') {
-      if (!isAdmin && credits < 50) { requireUpgrade('credits'); return }
+      if (!isAdmin && aiSourceRef.current !== 'own' && credits < 50) { requireUpgrade('credits'); return }
       await editCurrentPage(text)
     }
     else { if (projectName === 'Untitled project') autoNameProject(text); await fetchStyles(text, [...messages, { role: 'user', content: text }]) }
@@ -2251,7 +2353,7 @@ export default function ProjectPage() {
                       ))}
                     </div>
                   )}
-                  <p className="text-[11px] text-gray-400 mt-2">{(() => { const n = singlePage ? 1 : 1 + r.pageOptions.filter(o => pageSel[o.filename]).length; return `${n} page${n === 1 ? '' : 's'} ≈ ${n * 100} credits${isAdmin ? '' : ` · you have ${credits}`}` })()}</p>
+                  <p className="text-[11px] text-gray-400 mt-2">{(() => { const n = singlePage ? 1 : 1 + r.pageOptions.filter(o => pageSel[o.filename]).length; return ownMode ? `${n} page${n === 1 ? '' : 's'} · built on your own AI, no credits used` : `${n} page${n === 1 ? '' : 's'} ≈ ${n * 100} credits${isAdmin ? '' : ` · you have ${credits}`}` })()}</p>
                 </div>
               )}
               <button onClick={() => startBuild(false)} disabled={loading}
@@ -2365,6 +2467,50 @@ export default function ProjectPage() {
                     </span>
                   </span>
                 </button>
+                {/* WHICH AI BUILDS THIS SITE — Creapp's credits, or the visitor's
+                    own AI account through TensorPass AI Connect. */}
+                <div className="px-3 py-2 border-b border-gray-100 bg-gray-50">
+                  <div className="flex items-center gap-1 text-[11px]">
+                    <span className="text-gray-500 mr-1">Built with</span>
+                    <button onClick={() => chooseAiSource('credits')} disabled={loading}
+                      className={`px-2 py-1 rounded-md disabled:opacity-50 ${!ownMode ? 'bg-white border border-gray-200 text-gray-900 font-medium shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}>
+                      Creapp credits
+                    </button>
+                    <button onClick={() => chooseAiSource('own')} disabled={loading}
+                      className={`px-2 py-1 rounded-md disabled:opacity-50 ${ownMode ? 'bg-white border border-gray-200 text-gray-900 font-medium shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}>
+                      My own AI
+                    </button>
+                  </div>
+                  {ownMode && (
+                    <div className="mt-1.5 text-[11px] text-gray-600">
+                      {aiState.status === 'connected' ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate"><span className="text-emerald-600">&#9679;</span> Connected: {aiState.providerName}{aiState.model ? ` · ${aiState.model}` : ''}</span>
+                          <button onClick={() => { aiClient?.disconnect().catch(() => {}) }} className="text-gray-400 hover:text-gray-700 flex-shrink-0">Disconnect</button>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button onClick={() => { aiClient?.connect().catch(() => {}) }}
+                            disabled={!aiClient || aiState.status === 'checking' || aiState.status === 'connecting'}
+                            className="btn-dark px-2.5 py-1 rounded-md disabled:opacity-50">
+                            {aiState.status === 'connecting' ? 'Connecting…' : 'Connect your AI'}
+                          </button>
+                          {aiClient?.webAccounts.map(id => (
+                            <button key={id} onClick={() => { aiClient?.signIn(id).catch(() => {}) }}
+                              className="px-2 py-1 rounded-md border border-gray-200 bg-white hover:bg-gray-50">
+                              {id === 'tensorpass' ? 'Sign in with TensorPass' : id === 'openrouter' ? 'Sign in with OpenRouter' : `Sign in with ${id}`}
+                            </button>
+                          ))}
+                          {aiState.status === 'noWallet' && (
+                            <a href="https://tensorpass.app" target="_blank" rel="noopener noreferrer" className="underline text-gray-500 hover:text-gray-800">Get AI Wallet</a>
+                          )}
+                          {aiState.status === 'error' && <span className="text-red-600">{aiState.message}</span>}
+                        </div>
+                      )}
+                      <p className="mt-1 text-gray-400 leading-snug">Runs on your own AI account through TensorPass AI Connect. No Creapp credits are used.</p>
+                    </div>
+                  )}
+                </div>
                 <div className="flex-1 overflow-y-auto p-4 space-y-3">
                   {messages.length === 0 && (
                     <div className="text-center pt-16">
