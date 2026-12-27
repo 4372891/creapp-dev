@@ -1,9 +1,10 @@
 'use client'
 import Link from 'next/link'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
+import { getAiSource, setAiSource, type AiSource } from '@/lib/aiSource'
 import GoogleSignIn from '@/components/GoogleSignIn'
 
 const PENDING_KEY = 'creapp_initial_prompt'
@@ -46,6 +47,24 @@ export default function Home() {
   const [authError, setAuthError] = useState('')
   const [loading, setLoading] = useState(false)
   const [loggedIn, setLoggedIn] = useState(false)
+  // Which AI builds the site: Creapp's (credits) or the visitor's own AI
+  // account through TensorPass AI Connect. Saved in the browser, so the
+  // choice survives sign-up and the builder opens with it already set.
+  const [aiSource, setAiSourceState] = useState<AiSource>('credits')
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => { setAiSourceState(getAiSource()) }, [])
+
+  function chooseAiSource(source: AiSource) {
+    setAiSource(source)
+    setAiSourceState(source)
+  }
+
+  /** From the "Bring your own AI" section: switch to own AI, back to the box. */
+  function tryOwnAi() {
+    chooseAiSource('own')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+    setTimeout(() => promptRef.current?.focus(), 400)
+  }
 
   useEffect(() => {
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
@@ -199,6 +218,10 @@ export default function Home() {
       <nav className="flex items-center justify-between gap-3 px-5 sm:px-8 py-4 sm:py-5">
         <Link href="/" className="text-lg sm:text-xl font-semibold text-gray-900 tracking-tight">Creapp</Link>
         <div className="flex items-center gap-2 sm:gap-4">
+          <a href="#own-ai" className="text-sm text-gray-600 px-2 py-2 rounded-lg hover:text-gray-900 whitespace-nowrap">
+            <span className="hidden sm:inline">Use your own AI</span>
+            <span className="sm:hidden">Own AI</span>
+          </a>
           {loggedIn ? (
             <Link href="/dashboard" className="btn-dark text-sm px-4 sm:px-5 py-2 rounded-lg font-medium">
               My projects
@@ -235,6 +258,7 @@ export default function Home() {
         {/* Prompt box */}
         <div className="input-card w-full max-w-[600px] rounded-2xl p-4 sm:p-5 mb-6">
           <textarea
+            ref={promptRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -247,8 +271,24 @@ export default function Home() {
             className="w-full bg-transparent text-base text-gray-900 placeholder:text-gray-400 outline-none resize-none min-h-[60px]"
             rows={2}
           />
-          <div className="flex items-center justify-between mt-2">
-            <div />
+          <div className="flex items-center justify-between gap-2 mt-2">
+            {/* Which AI builds the site */}
+            <div className="flex items-center gap-1 text-xs" role="group" aria-label="Which AI builds your site">
+              <button
+                onClick={() => chooseAiSource('credits')}
+                aria-pressed={aiSource === 'credits'}
+                className={`px-2.5 py-1.5 rounded-full ${aiSource === 'credits' ? 'bg-gray-900 text-white' : 'text-gray-500 hover:text-gray-800'}`}
+              >
+                Creapp AI
+              </button>
+              <button
+                onClick={() => chooseAiSource('own')}
+                aria-pressed={aiSource === 'own'}
+                className={`px-2.5 py-1.5 rounded-full ${aiSource === 'own' ? 'bg-gray-900 text-white' : 'text-gray-500 hover:text-gray-800'}`}
+              >
+                My own AI · free
+              </button>
+            </div>
             <button
               onClick={handleSubmit}
               aria-label="Start building"
@@ -274,6 +314,49 @@ export default function Home() {
           ))}
         </div>
       </main>
+
+      {/* Bring your own AI — TensorPass AI Connect */}
+      <section id="own-ai" aria-labelledby="own-ai-heading" className="w-full max-w-4xl mx-auto px-5 sm:px-6 pb-16 sm:pb-20 scroll-mt-6">
+        <h2 id="own-ai-heading" className="text-xl sm:text-2xl font-semibold text-gray-900 tracking-tight text-center mb-2">
+          Bring your own AI
+        </h2>
+        <p className="text-sm sm:text-base text-gray-500 text-center mb-8 max-w-xl mx-auto">
+          Already pay for ChatGPT, Claude, Gemini or another AI? Build your Creapp site on it,
+          and use no Creapp credits.
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          {[
+            {
+              title: '1. Connect your AI',
+              text: 'Link the AI account you already have, with the AI Wallet browser extension or by signing in with TensorPass or OpenRouter.',
+            },
+            {
+              title: '2. Describe your business',
+              text: 'Creapp plans your site, writes every page and builds the menu, all on your own AI account, right in your browser.',
+            },
+            {
+              title: '3. No credits needed',
+              text: 'Building and editing your site uses no Creapp credits. Your AI account does the work.',
+            },
+          ].map((c) => (
+            <div key={c.title} className="input-card rounded-2xl p-5">
+              <h3 className="text-sm sm:text-base font-semibold text-gray-900 mb-1.5">{c.title}</h3>
+              <p className="text-sm text-gray-500 leading-relaxed">{c.text}</p>
+            </div>
+          ))}
+        </div>
+        <div className="text-center mt-6">
+          <button onClick={tryOwnAi} className="btn-dark text-sm px-5 py-2.5 rounded-lg font-medium">
+            Build with my own AI
+          </button>
+          <p className="text-xs text-gray-400 mt-3">
+            Powered by{' '}
+            <a href="https://tensorpass.app" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-gray-600">
+              TensorPass AI Connect
+            </a>
+          </p>
+        </div>
+      </section>
 
       {/* Built for AI search — the short version of /ai-visibility */}
       <section aria-labelledby="ai-search-heading" className="w-full max-w-4xl mx-auto px-5 sm:px-6 pb-16 sm:pb-20">
