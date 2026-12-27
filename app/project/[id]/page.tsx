@@ -1220,6 +1220,9 @@ export default function ProjectPage() {
     await addMsg('assistant', "On it! Give me about 2 minutes to build your homepage. Feel free to visit other tabs and come back — I'll be here when you return.\n\nOne heads-up before you see it: I'll fill the page with sample photos so the design looks real from the start. They're stand-ins, not your photos — you can swap in your own for free under \"Edit site\" → Photos whenever you're ready.")
     startCountdown(120) // ~2 minutes per page
 
+    // Set once the plan and the menu exist, so a failed homepage does not
+    // throw them away (see the catch below).
+    let readyPlan: SitePlan | null = null
     try {
       const pageSelection = { singlePage, pages: recipeFor(siteType).pageOptions.filter(o => pageSel[o.filename]).map(o => ({ name: o.name, filename: o.filename })) }
       let sitePlan: SitePlan
@@ -1244,6 +1247,7 @@ export default function ProjectPage() {
       }
       setNavHtml(navData.navHtml); setFooterHtml(navData.footerHtml)
       navHtmlRef.current = navData.navHtml; footerHtmlRef.current = navData.footerHtml
+      readyPlan = sitePlan
 
       const pageData = await generatePageAny({ plan: sitePlan, pageIndex: 0, navHtml: navData.navHtml, footerHtml: navData.footerHtml, projectId })
       if (pageData.error === 'insufficient_credits') { requireUpgrade('credits'); setBuildPhase('intake'); return }
@@ -1263,7 +1267,15 @@ export default function ProjectPage() {
     } catch (error) {
       if ((error as Error).name === 'AbortError') await addMsg('assistant', 'Build stopped.')
       else await addMsg('assistant', errText(error, 'Something went wrong'))
-      setBuildPhase('intake')
+      if (readyPlan) {
+        // The plan and the menu are done: keep them and offer every page as
+        // a button, instead of sending the visitor back to the details form.
+        setRemainingPlanIndices(readyPlan.pages.map((_, i) => i))
+        setBuildPhase('planning')
+        await addMsg('assistant', `Your site plan and menu are ready, so nothing is lost. Tap "${readyPlan.pages[0].name}" below to try that page again.`)
+      } else {
+        setBuildPhase('intake')
+      }
     } finally { setLoading(false); stopCountdown(); buildInProgress.current = false; abortRef.current = null }
   }
 
