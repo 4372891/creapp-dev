@@ -4,15 +4,17 @@
 // TensorPass AI Connect, see lib/aiConnect.ts), with exactly the same prompts
 // as the server path (lib/prompts.ts).
 //
-// Every request is made in short rounds that continue automatically:
+// Each step asks for its full length in ONE request (the same token limits
+// as the server path), because every request counts against the visitor's
+// AI limits — a TensorPass account without a plan, for example, gets 5 free
+// answers a week. When an answer is cut off anyway, the next round carries
+// on from its last character, so nothing is lost:
 //   - AI Wallet in Firefox stops an answer after about 31 seconds
-//     (tensorpass/aiconnect#1596), so each round asks for at most
-//     ROUND_TOKENS tokens and normally ends well before that;
+//     (tensorpass/aiconnect#1596): a page then takes ~2 rounds;
+//   - an answer can hit its token limit, or the network can drop;
 //   - Claude 4.6 and later refuse "prefill", so a round continues with the
 //     text so far as the AI's earlier reply plus a user message (see
-//     CONTINUE_PROMPT in lib/prompts.ts);
-//   - a round that gets cut off anyway (wallet stopped, network) loses
-//     nothing: the next round carries on from its last character.
+//     CONTINUE_PROMPT in lib/prompts.ts).
 
 import Anthropic from '@anthropic-ai/sdk'
 import { SiteFacts, SiteType } from './recipes'
@@ -39,11 +41,11 @@ import {
   type PageSelection,
 } from './prompts'
 
-/** Tokens per round. At the speeds measured on a Claude plan (~13,000
- *  characters in 30 s) a round takes about 15 s. */
-const ROUND_TOKENS = 2500
-/** A 24,000-token page is about 10 rounds; this leaves room for interruptions. */
-const MAX_ROUNDS = 16
+/** Output limit of each step, as in lib/claude.ts. */
+const TOKENS = { styles: 2500, plan: 3000, navFooter: 6000, page: 24000, edit: 24000 }
+/** Rounds per step. A 24,000-token page cut every ~31 s (Firefox wallet)
+ *  takes about 6; this leaves room for a few more interruptions. */
+const MAX_ROUNDS = 10
 /** Rounds in a row that bring no text before giving up. */
 const MAX_EMPTY_ROUNDS = 3
 /** Ignored: the visitor picks the model in their wallet. */
@@ -84,7 +86,7 @@ export function ownAiErrorMessage(err: unknown): string {
  *  it never reached its natural end within the rounds. */
 export async function generateRounds(
   ai: Anthropic,
-  request: { system: string; userContent: string },
+  request: { system: string; userContent: string; maxTokens: number },
   opts: RoundOptions = {}
 ): Promise<{ text: string; complete: boolean }> {
   const { signal, onProgress } = opts
@@ -110,7 +112,7 @@ export async function generateRounds(
     let stop: string | null = null
     try {
       const stream = ai.messages.stream(
-        { model: MODEL_HINT, max_tokens: ROUND_TOKENS, system: request.system, messages },
+        { model: MODEL_HINT, max_tokens: request.maxTokens, system: request.system, messages },
         { signal }
       )
       stream.on('text', (delta) => {
@@ -148,7 +150,7 @@ export async function generateRounds(
 // ─── The five steps, mirroring lib/claude.ts ────────────────────
 
 export async function stylesOwn(ai: Anthropic, prompt: string, opts?: RoundOptions): Promise<StylesResult> {
-  const { text } = await generateRounds(ai, { system: STYLES_PROMPT, userContent: prompt }, opts)
+  const { text } = await generateRounds(ai, { system: STYLES_PROMPT, userContent: prompt, maxTokens: TOKENS.styles }, opts)
   return parseStyles(text)
 }
 
@@ -166,7 +168,7 @@ export async function planOwn(
   const { prompt, chosenStyle, siteType, facts, pageSelection } = args
   const { text } = await generateRounds(
     ai,
-    { system: PLAN_PROMPT, userContent: planUserContent(prompt, chosenStyle, siteType, facts, pageSelection) },
+    { system: PLAN_PROMPT, userContent: planUserContent(prompt, chosenStyle, siteType, facts, pageSelection), maxTokens: TOKENS.plan },
     opts
   )
   return parsePlan(text, prompt, chosenStyle, siteType, facts, pageSelection)
@@ -180,7 +182,7 @@ export async function navFooterOwn(
 ): Promise<{ navHtml: string; footerHtml: string }> {
   const { text, complete } = await generateRounds(
     ai,
-    { system: NAV_FOOTER_PROMPT, userContent: navFooterUserContent(plan, userPrompt) },
+    { system: NAV_FOOTER_PROMPT, userContent: navFooterUserContent(plan, userPrompt), maxTokens: TOKENS.navFooter },
     opts
   )
   const parts = parseNavFooter(text, complete)
@@ -198,7 +200,7 @@ export async function pageOwn(
   opts?: RoundOptions
 ): Promise<string> {
   const system = `${PAGE_PROMPT}\n\n${siteContextBlock(plan, navHtml, footerHtml)}`
-  const { text, complete } = await generateRounds(ai, { system, userContent: pageUserContent(plan, pageIndex) }, opts)
+  const { text, complete } = await generateRounds(ai, { system, userContent: pageUserContent(plan, pageIndex), maxTokens: TOKENS.page }, opts)
   const html = extractHtml(text)
   if (!complete || isCompletePage(html, true)) {
     throw new Error(`The "${plan.pages[pageIndex]?.name || 'page'}" page came out incomplete. Please try again.`)
@@ -216,7 +218,7 @@ export async function editOwn(
 ): Promise<string> {
   const { text, complete } = await generateRounds(
     ai,
-    { system: PAGE_PROMPT, userContent: editUserContent(currentHtml, request, plan) },
+    { system: PAGE_PROMPT, userContent: editUserContent(currentHtml, request, plan), maxTokens: TOKENS.edit },
     opts
   )
   const html = extractHtml(text)
