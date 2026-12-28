@@ -1,7 +1,7 @@
 'use client'
 import Link from 'next/link'
 
-import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
+import { useState, useRef, useEffect, useMemo } from 'react'
 import { useRouter, useParams } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { slugify } from '@/lib/publish'
@@ -16,7 +16,8 @@ import { fireGoogleAdsConversion } from '@/lib/google-ads'
 import CustomDomain from '@/components/CustomDomain'
 import type Anthropic from '@anthropic-ai/sdk'
 import { useAiConnect, getAiConnect, anthropicFor, getAiSource, setAiSource, type AiSource } from '@/lib/aiConnect'
-import { stylesOwn, planOwn, navFooterOwn, pageOwn, editOwn, ownAiErrorMessage } from '@/lib/ownAi'
+import { stylesOwn, planOwn, navFooterOwn, pageOwn, editOwn, ownAiErrorMessage, classifyOwnAiError, type OwnAiFailureKind } from '@/lib/ownAi'
+import { WEB_ACCOUNT_NAMES, walletInstallUrl, visitorBrowser } from '@tensorpass/aiconnect'
 
 
 interface Message { role: 'user' | 'assistant'; content: string }
@@ -30,6 +31,27 @@ interface SitePlan {
   pages: { name: string; filename: string; purpose: string }[]
 }
 type BuildPhase = 'idle' | 'picking-style' | 'intake' | 'building' | 'reviewing' | 'planning' | 'done'
+
+// A build step that can be run again: after a failure ("Try again"), or once
+// the visitor connects their AI. A description, not a function, so it runs
+// with the form values of the moment it runs.
+// A project with a conversation but no saved site: the last build stopped
+// before its first page (or an older save failed). Said once per stranding.
+const RECOVER_MSG = "Your last build didn't finish, so there is no page yet. Your original request is still here: tap \"Rebuild my site\" to try again."
+const RECOVER_NO_CREDITS_MSG = "Your last build didn't finish, and rebuilding it needs credits this account doesn't have right now. Upgrading tops you back up, or you can build with your own AI for free (top of the chat)."
+
+// Shown while a TensorPass account without a plan is connected.
+const TENSORPASS_NO_PLAN_WARNING = 'This TensorPass account has no plan, so it gets 5 free answers a week, and building a site uses at least 4 (styles, plan, menu, each page). To build without that limit, connect AI Wallet with your own ChatGPT, Claude or Gemini account.'
+
+type RetryAction =
+  | { kind: 'styles'; prompt?: string }
+  | { kind: 'build'; skipFacts: boolean }
+  | { kind: 'page'; index: number }
+  | { kind: 'all' }
+  | { kind: 'edit'; request: string }
+
+// What failed last, shown with the buttons that get past it.
+interface Failure { message: string; kind: OwnAiFailureKind; retry: RetryAction }
 
 const SITES_DOMAIN = process.env.NEXT_PUBLIC_SITES_DOMAIN || 'creapp.dev'
 
@@ -612,41 +634,254 @@ export default function ProjectPage() {
   const ownMode = aiSource === 'own'
   const { client: aiClient, state: aiState } = useAiConnect()
   const aiConnected = aiState.status === 'connected'
-  // An own-AI step that was waiting for the visitor to connect their AI.
-  const pendingOwnActionRef = useRef<(() => void) | null>(null)
+  // The list of accounts to connect, shown while nothing is connected or
+  // when the visitor asks for another account.
+  const [showAccountChoices, setShowAccountChoices] = useState(false)
+  // Live feedback while the visitor's AI writes.
+  const [ownProgress, setOwnProgress] = useState(0)
+  const [ownSlow, setOwnSlow] = useState(false)
+  // A TensorPass account without a plan gets 5 free answers a week, and one
+  // build needs at least 4 (styles, plan, menu + footer, each page).
+  const [tensorPassNoPlan, setTensorPassNoPlan] = useState(false)
+  const [failure, setFailure] = useState<Failure | null>(null)
+  // A step waiting for the visitor to connect their AI.
+  const pendingOwnActionRef = useRef<RetryAction | null>(null)
 
   function chooseAiSource(source: AiSource) {
     aiSourceRef.current = source
     setAiSourceState(source)
     setAiSource(source)
+    if (source !== 'own') pendingOwnActionRef.current = null
+    setFailure(null)
+  }
+
+  /** Options for an own-AI step: the build's stop signal and live feedback. */
+  function ownOpts() {
+    setOwnProgress(0); setOwnSlow(false)
+    return {
+      signal: abortRef.current?.signal,
+      onProgress: (n: number) => setOwnProgress(n),
+      onSlow: (slow: boolean) => setOwnSlow(slow),
+    }
   }
 
   /** The visitor's AI, or null when it is not connected. Waits up to 3 s
-   *  while AI Connect is still checking, so a wallet that reconnects by
-   *  itself on page load is not mistaken for a missing one. */
+   *  while AI Connect is still checking or signing in, so a wallet that
+   *  reconnects by itself on page load is not mistaken for a missing one. */
   async function ownAiReady(): Promise<Anthropic | null> {
     const c = getAiConnect()
     if (!c) return null
-    for (let i = 0; i < 15 && (c.state.status === 'checking' || c.state.status === 'connecting'); i++) {
+    const busy = () => c.state.status === 'checking' || c.state.status === 'connecting' || c.state.status === 'signingIn'
+    for (let i = 0; i < 15 && busy(); i++) {
       await new Promise(r => setTimeout(r, 200))
     }
     return c.state.status === 'connected' ? anthropicFor(c) : null
   }
 
-  /** Asks the visitor to connect their AI; `retry` runs by itself once they do. */
-  async function askToConnect(retry: () => void) {
-    pendingOwnActionRef.current = retry
-    setChatOpen(true)
-    await addMsg('assistant', 'To build with your own AI, connect it first with "Connect your AI" at the top of this chat. I\'ll carry on by myself as soon as it\'s connected.')
+  /** Runs a build step again, with the current form values. */
+  function runAction(action: RetryAction) {
+    setFailure(null)
+    switch (action.kind) {
+      case 'styles': {
+        const prompt = action.prompt || userPrompt || messages.find(m => m.role === 'user')?.content || ''
+        if (prompt) fetchStyles(prompt, messages)
+        break
+      }
+      case 'build': startBuild(action.skipFacts); break
+      case 'page': buildOnePage(action.index); break
+      case 'all': buildAllRemaining(); break
+      case 'edit': editCurrentPage(action.request); break
+    }
   }
 
-  // The visitor just connected: run the step that was waiting for it.
+  /** Asks the visitor to connect their AI; the step runs by itself once they do. */
+  async function askToConnect(action: RetryAction) {
+    pendingOwnActionRef.current = action
+    setChatOpen(true)
+    setShowAccountChoices(true)
+    await addMsg('assistant', 'To build with your own AI, connect it first with the buttons at the top of this chat. I\'ll carry on by myself as soon as it\'s connected.')
+    // Connected just after the wait in ownAiReady ended: carry on, once the
+    // step that asked has finished (its finally must not undo the new run).
+    if (getAiConnect()?.state.status === 'connected' && pendingOwnActionRef.current === action) {
+      pendingOwnActionRef.current = null
+      setTimeout(() => runAction(action), 0)
+    }
+  }
+
+  /** "Continue with your AI": runs the step now when connected (a click lets
+   *  a locked AI Wallet open its unlock window), otherwise opens the wallet's
+   *  approval window and runs the step once connected. */
+  function continueWithAi(action: RetryAction) {
+    if (aiState.status === 'connected') { runAction(action); return }
+    pendingOwnActionRef.current = action
+    setChatOpen(true)
+    setShowAccountChoices(true)
+    if (aiClient?.walletHost) aiClient.connect().catch(() => {})
+  }
+
+  /** Switches the answering account to the AI Wallet: picks it when it can
+   *  already answer, asks it to connect when installed, else offers the install. */
+  function switchToWallet() {
+    if (aiState.status === 'connected' && aiState.otherSource === 'wallet') { aiClient?.answerWith('wallet'); return }
+    if (aiClient?.walletHost) { aiClient.connect().catch(() => {}); return }
+    window.open(walletInstallUrl(visitorBrowser()), '_blank', 'noopener,noreferrer')
+  }
+
+  /** Opens TensorPass's own page to subscribe the signed-in account to a plan. */
+  async function openTensorPassPlan() {
+    // Opened during the click, so the browser does not block it.
+    const tab = window.open('', '_blank')
+    try {
+      const access = getAiConnect()?.planAccess()
+      if (!access) throw new Error('no TensorPass account')
+      const sub = await access.subscription()
+      const offer = sub.plans.find(p => p.price) || sub.plans[0]
+      if (!offer) throw new Error('no plans')
+      const url = await access.billingPage(offer.id)
+      if (tab) tab.location.href = url; else window.location.href = url
+    } catch {
+      if (tab) tab.location.href = 'https://tensorpass.app'
+    }
+  }
+
+  /** Shows what failed, in the chat and with buttons that get past it. */
+  async function reportFailure(error: unknown, fallback: string, retry: RetryAction) {
+    if ((error as Error)?.name === 'AbortError') {
+      setFailure(null)
+      await addMsg('assistant', 'Build stopped.')
+      return
+    }
+    const message = errText(error, fallback)
+    setFailure({ message, kind: aiSourceRef.current === 'own' ? classifyOwnAiError(error) : 'other', retry })
+    await addMsg('assistant', message)
+  }
+
+  // The visitor just connected their AI: run the step that was waiting.
   useEffect(() => {
-    if (!aiConnected || !pendingOwnActionRef.current) return
-    const run = pendingOwnActionRef.current
+    if (!aiConnected) return
+    setShowAccountChoices(false)
+    const action = pendingOwnActionRef.current
+    if (!action || aiSourceRef.current !== 'own') return
     pendingOwnActionRef.current = null
-    run()
+    runAction(action)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiConnected])
+
+  // A TensorPass account answers: check whether it has a plan, to warn
+  // before a build that its free answers may not be enough.
+  const tensorPassSignIn = aiState.status === 'connected' && aiState.account === 'tensorpass' ? (aiState.signInId || 'signed-in') : null
+  useEffect(() => {
+    setTensorPassNoPlan(false)
+    if (!tensorPassSignIn) return
+    const access = getAiConnect()?.planAccess()
+    if (!access) return
+    let live = true
+    access.subscription().then(sub => { if (live) setTensorPassNoPlan(sub.status !== 'active') }).catch(() => {})
+    return () => { live = false }
+  }, [tensorPassSignIn])
+
+  /** Saves a build that has no page yet: the chosen style and details, and
+   *  once they exist the plan and menu. A failed or interrupted build then
+   *  resumes where it stopped instead of starting over. saveProgress takes
+   *  over as soon as there is a page. */
+  async function saveDraft(d: { phase: BuildPhase; style?: StyleOption | null; pageSel?: Record<string, boolean>; singlePage?: boolean; plan?: SitePlan; navHtml?: string; footerHtml?: string }) {
+    if (pagesRef.current.length > 0) return
+    const html = JSON.stringify({
+      draft: true,
+      pages: [],
+      chosenStyle: d.style ?? chosenStyle,
+      siteType,
+      facts,
+      pageSel: d.pageSel ?? pageSel,
+      singlePage: d.singlePage ?? singlePage,
+      userPrompt,
+      offeredStyles,
+      plan: d.plan,
+      navHtml: d.navHtml,
+      footerHtml: d.footerHtml,
+      // NOT "buildPhase": /api/generate-page keeps a saved buildPhase when it
+      // stores a page, and a draft's would override the 'reviewing' default.
+      draftPhase: d.phase,
+    })
+    try {
+      await fetch('/api/save', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ projectId, html }) })
+    } catch { /* best effort: the build itself goes on */ }
+  }
+
+  // The other source that could answer (AI Connect's otherSource).
+  const otherSource = aiState.status === 'connected' ? aiState.otherSource : undefined
+
+  /** Which account answers, in plain words. */
+  function answeringLabel(): string {
+    if (aiState.status !== 'connected') return ''
+    const who = aiState.account ? `${WEB_ACCOUNT_NAMES[aiState.account]} account` : 'AI Wallet'
+    const provider = aiState.providerName && aiState.providerName !== who.replace(' account', '') ? ` · ${aiState.providerName}` : ''
+    return `${who}${provider}${aiState.model ? ` · ${aiState.model}` : ''}`
+  }
+
+  /** The ways to connect: the AI Wallet, and the web accounts this site offers. */
+  function renderAccountChoices() {
+    if (aiState.status === 'checking') return <span className="text-gray-500">Looking for your AI…</span>
+    if (aiState.status === 'connecting') return <span className="text-gray-500">Approve Creapp in the AI Wallet window…</span>
+    if (aiState.status === 'signingIn') return <span className="text-gray-500">Finish signing in with {WEB_ACCOUNT_NAMES[aiState.account]}…</span>
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        {aiClient?.walletHost ? (
+          <button onClick={() => { aiClient?.connect().catch(() => {}) }} className="btn-dark px-2.5 py-1 rounded-md">
+            Connect AI Wallet
+          </button>
+        ) : (
+          <a href={walletInstallUrl(visitorBrowser())} target="_blank" rel="noopener noreferrer" className="btn-dark px-2.5 py-1 rounded-md">
+            Get AI Wallet
+          </a>
+        )}
+        {aiClient?.webAccounts.map(id => (
+          <button key={id} onClick={() => { aiClient?.signIn(id).catch(() => {}) }}
+            className="px-2 py-1 rounded-md border border-gray-200 bg-white hover:bg-gray-50">
+            Sign in with {WEB_ACCOUNT_NAMES[id]}
+          </button>
+        ))}
+      </div>
+    )
+  }
+
+  /** A failure, with the buttons that get past it. */
+  function renderFailure() {
+    if (!failure) return null
+    const f = failure
+    const walletAnswers = aiState.status === 'connected' && !aiState.account
+    return (
+      <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2.5 text-left">
+        <p className="text-xs text-red-800 leading-relaxed">{f.message}</p>
+        <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs">
+          {f.kind === 'connect' ? (
+            <button onClick={() => continueWithAi(f.retry)} className="btn-dark px-3 py-1.5 rounded-md font-medium">Continue with your AI</button>
+          ) : (
+            <button onClick={() => runAction(f.retry)} className="btn-dark px-3 py-1.5 rounded-md font-medium">Try again</button>
+          )}
+          {f.kind === 'limit' && !walletAnswers && (
+            <button onClick={switchToWallet} className="px-3 py-1.5 rounded-md border border-gray-200 bg-white hover:bg-gray-50">Use AI Wallet</button>
+          )}
+          {f.kind === 'limit' && aiState.status === 'connected' && aiState.account === 'tensorpass' && (
+            <button onClick={() => { openTensorPassPlan() }} className="px-3 py-1.5 rounded-md border border-gray-200 bg-white hover:bg-gray-50">Get a TensorPass plan</button>
+          )}
+          {f.kind === 'limit' && (
+            <button onClick={() => { setShowAccountChoices(true); setChatOpen(true) }} className="px-3 py-1.5 rounded-md text-gray-600 hover:text-gray-900">Use another account</button>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  /** Shown when the visitor's AI has not written a word for a while. */
+  function renderSlowHint() {
+    return (
+      <span className="block text-[11px] text-amber-700 leading-snug">
+        Your AI hasn&apos;t started writing yet. If an AI Wallet window is open, approve or unlock it.{' '}
+        <button onClick={stopBuild} className="underline">Stop</button>
+      </span>
+    )
+  }
 
   /** The message to show for a failed step: the AI's own words in own-AI mode. */
   function errText(error: unknown, fallback: string): string {
@@ -899,16 +1134,16 @@ export default function ProjectPage() {
   async function generatePageAny(body: { plan: SitePlan | null; pageIndex: number; navHtml: string; footerHtml: string; projectId: string }): Promise<{ html?: string; error?: string }> {
     if (aiSourceRef.current !== 'own') return callGeneratePage(body)
     const ai = await ownAiReady()
-    if (!ai || !body.plan) return { error: 'Your AI is not connected anymore. Connect it again at the top of this chat, then try again.' }
-    try {
-      const raw = await pageOwn(ai, body.plan, body.pageIndex, body.navHtml, body.footerHtml, { signal: abortRef.current?.signal })
-      // The server path does this in /api/generate-page: wire the page's
-      // forms to THIS site's inbox.
-      return { html: raw.split('__CREAPP_SITE_ID__').join(String(projectId)) }
-    } catch (e) {
-      if ((e as Error).name === 'AbortError') throw e
-      return { error: ownAiErrorMessage(e) }
+    if (!ai || !body.plan) {
+      // status 401 makes the failure offer "Continue with your AI".
+      throw Object.assign(new Error('Your AI is not connected anymore. Connect it again at the top of this chat, then try again.'), { status: 401 })
     }
+    // Errors are thrown as they are, so the caller's failure keeps the AI's
+    // status (out of answers, locked...) and offers the right buttons.
+    const raw = await pageOwn(ai, body.plan, body.pageIndex, body.navHtml, body.footerHtml, ownOpts())
+    // The server path does this in /api/generate-page: wire the page's
+    // forms to THIS site's inbox.
+    return { html: raw.split('__CREAPP_SITE_ID__').join(String(projectId)) }
   }
 
   /** Returns null when the balance could not be read. Null means UNKNOWN,
@@ -1111,6 +1346,26 @@ export default function ProjectPage() {
           } else {
             setBuildPhase('done')
           }
+        } else if (parsed.draft) {
+          // A build that has no page yet (see saveDraft): resume it where it
+          // stopped, with the chosen style and details, and the plan and menu
+          // when they were made.
+          if (parsed.chosenStyle) setChosenStyle(parsed.chosenStyle)
+          if (parsed.siteType) setSiteType(parsed.siteType)
+          if (parsed.facts) setFacts(parsed.facts)
+          if (parsed.pageSel) setPageSel(parsed.pageSel)
+          if (typeof parsed.singlePage === 'boolean') setSinglePage(parsed.singlePage)
+          if (parsed.userPrompt) setUserPrompt(parsed.userPrompt)
+          if (Array.isArray(parsed.offeredStyles)) setOfferedStyles(parsed.offeredStyles)
+          if (parsed.plan && parsed.plan.pages && parsed.navHtml && parsed.footerHtml) {
+            setPlan(parsed.plan)
+            setNavHtml(parsed.navHtml); navHtmlRef.current = parsed.navHtml
+            setFooterHtml(parsed.footerHtml); footerHtmlRef.current = parsed.footerHtml
+            setRemainingPlanIndices(parsed.plan.pages.map((_: unknown, i: number) => i))
+            setBuildPhase('planning')
+          } else {
+            setBuildPhase(parsed.chosenStyle ? 'intake' : 'idle')
+          }
         } else { throw new Error('legacy') }
       } catch { setPages([{ name: 'Home', filename: 'index.html', html: savedHtml }]); setBuildPhase('done') }
     }
@@ -1139,13 +1394,15 @@ export default function ProjectPage() {
       // is that request.
       const firstPrompt = loaded.find(m => m.role === 'user')?.content || ''
       const affordable = admin || aiSourceRef.current === 'own' || (sub ? sub.credits >= PAGE_COST : true)
+      const lastMsg = loaded[loaded.length - 1]?.content
       setBuildPhase('idle')
       if (firstPrompt && affordable) {
         setRecoverPrompt(firstPrompt)
-        await addMsg('assistant', "It looks like this site didn't finish saving last time — that can happen on a shaky connection, and unfortunately the page itself wasn't stored. Your original request is still here, so I can rebuild it. Tap \"Rebuild my site\" below to try again.")
+        // Said once, not again on every visit (addMsg stores it).
+        if (lastMsg !== RECOVER_MSG) await addMsg('assistant', RECOVER_MSG)
       } else if (firstPrompt) {
         // History exists but no credits to rebuild.
-        await addMsg('assistant', "This site didn't finish saving last time, and rebuilding it needs credits this account doesn't have right now. Upgrading tops you back up and I'll rebuild it straight away.")
+        if (lastMsg !== RECOVER_NO_CREDITS_MSG) await addMsg('assistant', RECOVER_NO_CREDITS_MSG)
         requireUpgrade('credits')
       }
     }
@@ -1153,14 +1410,22 @@ export default function ProjectPage() {
 
   // ── Styles (free) ──
   async function fetchStyles(prompt: string, msgs: Message[]) {
-    setLoading(true); setBuildPhase('picking-style'); setUserPrompt(prompt)
+    setFailure(null)
+    setUserPrompt(prompt)
+    setLoading(true)
+    const own = aiSourceRef.current === 'own' ? await ownAiReady() : null
+    if (aiSourceRef.current === 'own' && !own) {
+      setLoading(false); setBuildPhase('idle')
+      await askToConnect({ kind: 'styles', prompt })
+      return
+    }
+    setBuildPhase('picking-style')
     setProgressMessage('Generating style options...')
+    abortRef.current = new AbortController()
     try {
       let data
-      if (aiSourceRef.current === 'own') {
-        const ai = await ownAiReady()
-        if (!ai) { setBuildPhase('idle'); await askToConnect(() => fetchStyles(prompt, msgs)); return }
-        data = await stylesOwn(ai, prompt)
+      if (own) {
+        data = await stylesOwn(own, prompt, ownOpts())
       } else {
         const res = await fetch('/api/styles', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ prompt }) })
         data = await res.json()
@@ -1172,13 +1437,15 @@ export default function ProjectPage() {
       if (data.prefill && typeof data.prefill === 'object') setFacts(prev => ({ ...data.prefill, ...prev }))
       await addMsg('assistant', 'Pick a style direction for your site:')
     } catch (error) {
-      await addMsg('assistant', errText(error, 'Failed to generate styles'))
       setBuildPhase('idle')
-    } finally { setLoading(false); setProgressMessage('') }
+      await reportFailure(error, 'Failed to generate styles', { kind: 'styles', prompt })
+    } finally { setLoading(false); setProgressMessage(''); abortRef.current = null }
   }
 
   // ── Style picked → collect real details (intake) before building ──
-  const onStylePicked = useCallback(async (style: StyleOption) => {
+  // A plain function: as a useCallback with [projectId] it read the siteType
+  // of its first render, so the page options could come from the wrong recipe.
+  async function onStylePicked(style: StyleOption) {
     if (buildInProgress.current) return
     setStyleOptions([])
     setChosenStyle(style)
@@ -1190,17 +1457,19 @@ export default function ProjectPage() {
     setPageSel(init)
     setSinglePage(r0.singlePageDefault)
     setBuildPhase('intake')
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId])
+    await saveDraft({ phase: 'intake', style, pageSel: init, singlePage: r0.singlePageDefault })
+  }
 
   // ── Build: plan (free) + nav/footer (free) + homepage (100 credits) ──
   async function startBuild(skipFacts: boolean) {
     if (buildInProgress.current) return
+    setFailure(null)
 
     // Credit check BEFORE any API calls (own-AI builds use no credits)
     if (!isAdmin && aiSourceRef.current !== 'own' && credits < 100) { requireUpgrade('credits'); return }
+    buildInProgress.current = true   // held during the wait for the AI below
     const own = aiSourceRef.current === 'own' ? await ownAiReady() : null
-    if (aiSourceRef.current === 'own' && !own) { await askToConnect(() => startBuild(skipFacts)); return }
+    if (aiSourceRef.current === 'own' && !own) { buildInProgress.current = false; await askToConnect({ kind: 'build', skipFacts }); return }
 
     // Clean the collected facts: trim everything, drop empties.
     const f: SiteFacts = {}
@@ -1227,7 +1496,7 @@ export default function ProjectPage() {
       const pageSelection = { singlePage, pages: recipeFor(siteType).pageOptions.filter(o => pageSel[o.filename]).map(o => ({ name: o.name, filename: o.filename })) }
       let sitePlan: SitePlan
       if (own) {
-        sitePlan = await planOwn(own, { prompt: userPrompt, chosenStyle: chosenStyle || undefined, siteType: siteType as SiteType, facts: f, pageSelection }, { signal: abortRef.current.signal })
+        sitePlan = await planOwn(own, { prompt: userPrompt, chosenStyle: chosenStyle || undefined, siteType: siteType as SiteType, facts: f, pageSelection }, ownOpts())
       } else {
         const planRes = await fetch('/api/plan', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ prompt: userPrompt, chosenStyle, siteType, facts: f, pageSelection }), signal: abortRef.current.signal })
         const planData = await planRes.json()
@@ -1238,7 +1507,7 @@ export default function ProjectPage() {
 
       let navData: { navHtml: string; footerHtml: string }
       if (own) {
-        navData = await navFooterOwn(own, sitePlan, userPrompt, { signal: abortRef.current.signal })
+        navData = await navFooterOwn(own, sitePlan, userPrompt, ownOpts())
       } else {
         const navRes = await fetch('/api/generate-nav-footer', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ plan: sitePlan, userPrompt }), signal: abortRef.current.signal })
         const navJson = await navRes.json()
@@ -1248,6 +1517,7 @@ export default function ProjectPage() {
       setNavHtml(navData.navHtml); setFooterHtml(navData.footerHtml)
       navHtmlRef.current = navData.navHtml; footerHtmlRef.current = navData.footerHtml
       readyPlan = sitePlan
+      await saveDraft({ phase: 'planning', plan: sitePlan, navHtml: navData.navHtml, footerHtml: navData.footerHtml })
 
       const pageData = await generatePageAny({ plan: sitePlan, pageIndex: 0, navHtml: navData.navHtml, footerHtml: navData.footerHtml, projectId })
       if (pageData.error === 'insufficient_credits') { requireUpgrade('credits'); setBuildPhase('intake'); return }
@@ -1265,16 +1535,18 @@ export default function ProjectPage() {
       await addMsg('assistant', "Here's your homepage!\n\nRemember the photos are samples — tap \"Edit text, photos & links\" and pick the Photos tab to put your own in, free. The yellow strip above your site says how many are still stand-ins.\n\nDo you like the design?")
       setBuildPhase('reviewing'); setShowApprovalButtons(true)
     } catch (error) {
-      if ((error as Error).name === 'AbortError') await addMsg('assistant', 'Build stopped.')
-      else await addMsg('assistant', errText(error, 'Something went wrong'))
       if (readyPlan) {
-        // The plan and the menu are done: keep them and offer every page as
-        // a button, instead of sending the visitor back to the details form.
+        // The plan and the menu are done (and saved): keep them and offer
+        // every page as a button, instead of going back to the details form.
         setRemainingPlanIndices(readyPlan.pages.map((_, i) => i))
         setBuildPhase('planning')
-        await addMsg('assistant', `Your site plan and menu are ready, so nothing is lost. Tap "${readyPlan.pages[0].name}" below to try that page again.`)
+        await reportFailure(error, 'Something went wrong', { kind: 'page', index: 0 })
+        if ((error as Error).name !== 'AbortError') {
+          await addMsg('assistant', `Your site plan and menu are saved, so nothing is lost. Tap "${readyPlan.pages[0].name}" below to build that page.`)
+        }
       } else {
         setBuildPhase('intake')
+        await reportFailure(error, 'Something went wrong', { kind: 'build', skipFacts })
       }
     } finally { setLoading(false); stopCountdown(); buildInProgress.current = false; abortRef.current = null }
   }
@@ -1316,7 +1588,9 @@ export default function ProjectPage() {
   async function buildOnePage(planIndex: number) {
     if (!isAdmin && aiSourceRef.current !== 'own' && credits < 100) { requireUpgrade('credits'); return }
     if (buildInProgress.current) return
-    if (aiSourceRef.current === 'own' && !(await ownAiReady())) { await askToConnect(() => buildOnePage(planIndex)); return }
+    buildInProgress.current = true   // held during the wait for the AI below
+    if (aiSourceRef.current === 'own' && !(await ownAiReady())) { buildInProgress.current = false; await askToConnect({ kind: 'page', index: planIndex }); return }
+    setFailure(null)
     buildInProgress.current = true; setBuildPhase('building'); setLoading(true)
     abortRef.current = new AbortController()
     const pageName = plan!.pages[planIndex].name
@@ -1340,8 +1614,8 @@ export default function ProjectPage() {
       await addMsg('assistant', `Here's the ${pageName} page. Do you like it?`)
       setBuildPhase('reviewing'); setShowApprovalButtons(true)
     } catch (error) {
-      if ((error as Error).name !== 'AbortError') await addMsg('assistant', error instanceof Error ? error.message : 'Something went wrong')
       setBuildPhase('planning')
+      await reportFailure(error, 'Something went wrong', { kind: 'page', index: planIndex })
     } finally { setLoading(false); stopCountdown(); buildInProgress.current = false; abortRef.current = null }
   }
 
@@ -1352,7 +1626,9 @@ export default function ProjectPage() {
       if (credits < 100) { requireUpgrade('credits'); return }
     }
     if (buildInProgress.current) return
-    if (aiSourceRef.current === 'own' && !(await ownAiReady())) { await askToConnect(() => buildAllRemaining()); return }
+    buildInProgress.current = true   // held during the wait for the AI below
+    if (aiSourceRef.current === 'own' && !(await ownAiReady())) { buildInProgress.current = false; await askToConnect({ kind: 'all' }); return }
+    setFailure(null)
     buildInProgress.current = true; setBuildPhase('building'); setLoading(true)
     abortRef.current = new AbortController()
     await addMsg('user', 'Create all at once')
@@ -1394,7 +1670,7 @@ export default function ProjectPage() {
         setBuildPhase('planning')
       }
     } catch (error) {
-      if ((error as Error).name !== 'AbortError') await addMsg('assistant', error instanceof Error ? error.message : 'Something went wrong')
+      await reportFailure(error, 'Something went wrong', { kind: 'all' })
       // Figure out which pages were actually built and update remaining indices
       const built = currentPages.length - pages.length
       const builtIndices = indicesToBuild.slice(0, built)
@@ -1418,12 +1694,19 @@ export default function ProjectPage() {
 
   // ── Edit (50 credits) ──
   async function editCurrentPage(changeRequest: string) {
-    setLoading(true); const pageName = pages[activePageIndex].name; setProgressMessage(`Updating ${pageName}...`)
+    setFailure(null)
+    setLoading(true)
+    const own = aiSourceRef.current === 'own' ? await ownAiReady() : null
+    if (aiSourceRef.current === 'own' && !own) {
+      setLoading(false)
+      await askToConnect({ kind: 'edit', request: changeRequest })
+      return
+    }
+    const pageName = pages[activePageIndex].name; setProgressMessage(`Updating ${pageName}...`)
+    abortRef.current = new AbortController()
     try {
-      const own = aiSourceRef.current === 'own' ? await ownAiReady() : null
-      if (aiSourceRef.current === 'own' && !own) { await askToConnect(() => editCurrentPage(changeRequest)); return }
       const data = own
-        ? { html: (await editOwn(own, pages[activePageIndex].html, changeRequest, plan || undefined)).split('__CREAPP_SITE_ID__').join(String(projectId)), error: undefined as string | undefined }
+        ? { html: (await editOwn(own, pages[activePageIndex].html, changeRequest, plan || undefined, ownOpts())).split('__CREAPP_SITE_ID__').join(String(projectId)), error: undefined as string | undefined }
         : await (await fetch('/api/chat', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ message: changeRequest, currentPageHtml: pages[activePageIndex].html, plan, projectId }) })).json()
       if (data.error === 'insufficient_credits') { requireUpgrade('credits'); return }
       if (data.error === 'generation_incomplete') throw new Error('That edit came out incomplete, so I discarded it and refunded your credits. Please try asking again.')
@@ -1461,8 +1744,8 @@ export default function ProjectPage() {
       setPages(updated); await saveProgress(updated)
       if (buildPhase === 'reviewing') { await addMsg('assistant', 'Updated! Do you like it now?'); setShowApprovalButtons(true) }
       else { await addMsg('assistant', `Updated "${pageName}".`) }
-    } catch (error) { await addMsg('assistant', errText(error, 'Something went wrong')) }
-    finally { setLoading(false); setProgressMessage('') }
+    } catch (error) { await reportFailure(error, 'Something went wrong', { kind: 'edit', request: changeRequest }) }
+    finally { setLoading(false); setProgressMessage(''); abortRef.current = null }
   }
 
   async function send() {
@@ -2230,7 +2513,7 @@ export default function ProjectPage() {
                         <>
                           <span className="text-2xl" aria-hidden="true">&#128260;</span>
                           <p className="text-gray-700 text-sm sm:text-base font-medium text-center px-6 max-w-sm">
-                            This site didn&apos;t finish saving last time
+                            Your last build didn&apos;t finish
                           </p>
                           <p className="text-gray-400 text-xs text-center px-6 max-w-sm -mt-1">
                             Your original request is safe. Rebuild it now:
@@ -2241,18 +2524,41 @@ export default function ProjectPage() {
                             Rebuild my site
                           </button>
                         </>
+                      ) : failure && !loading ? (
+                        /* Something stopped the build: say what, with the way past it. */
+                        <div className="w-full max-w-sm px-6">{renderFailure()}</div>
+                      ) : !loading && ownMode && aiState.status !== 'connected' ? (
+                        /* Own AI chosen but not connected: connecting is the next step. */
+                        <div className="w-full max-w-sm px-6 text-center">
+                          <p className="text-gray-700 text-sm font-medium mb-1">Connect your AI to build this site</p>
+                          <p className="text-gray-400 text-xs mb-3">It is built on your own AI account, with no Creapp credits.</p>
+                          <div className="flex justify-center text-xs">{renderAccountChoices()}</div>
+                        </div>
+                      ) : !loading && buildPhase === 'idle' && messages.some(m => m.role === 'user') && (ownMode || isAdmin || credits >= PAGE_COST) ? (
+                        /* Nothing running, a request waiting: say so, don't pulse. */
+                        <button onClick={() => runAction({ kind: 'styles' })}
+                          className="px-5 py-2.5 rounded-lg text-sm font-semibold bg-gray-900 text-white hover:bg-gray-800">
+                          Start building
+                        </button>
                       ) : (
                         <>
-                          <div className="flex gap-1.5" aria-hidden="true">
-                            <span className="w-2 h-2 rounded-full brand-dot animate-pulse" style={{ animationDelay: '0ms' }} />
-                            <span className="w-2 h-2 rounded-full brand-dot animate-pulse" style={{ animationDelay: '200ms' }} />
-                            <span className="w-2 h-2 rounded-full brand-dot animate-pulse" style={{ animationDelay: '400ms' }} />
-                          </div>
+                          {loading && (
+                            <div className="flex gap-1.5" aria-hidden="true">
+                              <span className="w-2 h-2 rounded-full brand-dot animate-pulse" style={{ animationDelay: '0ms' }} />
+                              <span className="w-2 h-2 rounded-full brand-dot animate-pulse" style={{ animationDelay: '200ms' }} />
+                              <span className="w-2 h-2 rounded-full brand-dot animate-pulse" style={{ animationDelay: '400ms' }} />
+                            </div>
+                          )}
                           {/* Grey on grey was unreadable. This uses the homepage
-                              palette, deepened enough to actually read on white. */}
-                          <p className="brand-gradient-text text-base sm:text-lg font-semibold animate-pulse text-center px-4">
+                              palette, deepened enough to actually read on white.
+                              It pulses only while something is actually running. */}
+                          <p className={`brand-gradient-text text-base sm:text-lg font-semibold text-center px-4 ${loading ? 'animate-pulse' : ''}`}>
                             Your website will appear here
                           </p>
+                          {loading && ownMode && ownProgress > 0 && (
+                            <p className="text-xs text-gray-500">{ownProgress.toLocaleString()} characters written on your AI</p>
+                          )}
+                          {loading && ownMode && ownSlow && <div className="px-6 text-center">{renderSlowHint()}</div>}
                         </>
                       )}
                     </div>
@@ -2270,7 +2576,7 @@ export default function ProjectPage() {
             and then shown nothing to pick. Now it fills the width below `md`
             and sits above the chat. */}
         {buildPhase === 'picking-style' && styleOptions.length > 0 && (
-          <div className="absolute inset-0 z-20 bg-gray-50 flex">
+          <div className={`absolute inset-0 z-20 bg-gray-50 flex ${chatLocked ? '' : chatOpen ? 'md:left-[408px]' : 'md:left-12'}`}>
             <div className="hidden md:block flex-1" />
             <div className="w-full md:w-[320px] overflow-y-auto p-4 space-y-3 md:border-l border-gray-200 bg-white">
               <p className="text-sm font-medium text-gray-700 mb-2">Choose a style:</p>
@@ -2293,9 +2599,18 @@ export default function ProjectPage() {
 
         {/* INTAKE — real details before the first build */}
         {buildPhase === 'intake' && (() => { const r = recipeFor(siteType); return (
-          <div className="absolute inset-0 z-20 bg-gray-50 flex">
+          <div className={`absolute inset-0 z-20 bg-gray-50 flex ${chatLocked ? '' : chatOpen ? 'md:left-[408px]' : 'md:left-12'}`}>
             <div className="hidden md:block flex-1" />
             <div className="w-full md:w-[380px] overflow-y-auto p-4 sm:p-5 md:border-l border-gray-200 bg-white">
+              {failure && !loading && <div className="mb-4">{renderFailure()}</div>}
+              {ownMode && (
+                <div className="mb-4 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2.5 text-[11px] text-gray-600">
+                  {aiState.status === 'connected'
+                    ? <p>Building on your own AI: {answeringLabel()}</p>
+                    : <><p className="mb-1.5">Connect your AI to build:</p>{renderAccountChoices()}</>}
+                  {tensorPassNoPlan && <p className="mt-1.5 text-amber-700 leading-snug">{TENSORPASS_NO_PLAN_WARNING}</p>}
+                </div>
+              )}
               <p className="text-sm font-semibold text-gray-900">Make it real</p>
               <p className="text-xs text-gray-500 mt-1 mb-4">{r.intro} Anything you leave blank simply won&apos;t appear — nothing gets invented.</p>
               <div className="space-y-3">
@@ -2494,32 +2809,28 @@ export default function ProjectPage() {
                     </button>
                   </div>
                   {ownMode && (
-                    <div className="mt-1.5 text-[11px] text-gray-600">
-                      {aiState.status === 'connected' ? (
+                    <div className="mt-1.5 text-[11px] text-gray-600 space-y-1.5">
+                      {aiState.status === 'connected' && (
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate"><span className="text-emerald-600">&#9679;</span> Connected: {aiState.providerName}{aiState.model ? ` · ${aiState.model}` : ''}</span>
-                          <button onClick={() => { aiClient?.disconnect().catch(() => {}) }} className="text-gray-400 hover:text-gray-700 flex-shrink-0">Disconnect</button>
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button onClick={() => { aiClient?.connect().catch(() => {}) }}
-                            disabled={!aiClient || aiState.status === 'checking' || aiState.status === 'connecting'}
-                            className="btn-dark px-2.5 py-1 rounded-md disabled:opacity-50">
-                            {aiState.status === 'connecting' ? 'Connecting…' : 'Connect your AI'}
-                          </button>
-                          {aiClient?.webAccounts.map(id => (
-                            <button key={id} onClick={() => { aiClient?.signIn(id).catch(() => {}) }}
-                              className="px-2 py-1 rounded-md border border-gray-200 bg-white hover:bg-gray-50">
-                              {id === 'tensorpass' ? 'Sign in with TensorPass' : id === 'openrouter' ? 'Sign in with OpenRouter' : `Sign in with ${id}`}
+                          <span className="truncate"><span className="text-emerald-600">&#9679;</span> {answeringLabel()}</span>
+                          <span className="flex items-center gap-2 flex-shrink-0">
+                            <button onClick={() => setShowAccountChoices(v => !v)} className="text-gray-500 hover:text-gray-800">
+                              {showAccountChoices ? 'Close' : 'Change'}
                             </button>
-                          ))}
-                          {aiState.status === 'noWallet' && (
-                            <a href="https://tensorpass.app" target="_blank" rel="noopener noreferrer" className="underline text-gray-500 hover:text-gray-800">Get AI Wallet</a>
-                          )}
-                          {aiState.status === 'error' && <span className="text-red-600">{aiState.message}</span>}
+                            <button onClick={() => { aiClient?.disconnect().catch(() => {}) }} className="text-gray-400 hover:text-gray-700">Disconnect</button>
+                          </span>
                         </div>
                       )}
-                      <p className="mt-1 text-gray-400 leading-snug">Runs on your own AI account through TensorPass AI Connect. No Creapp credits are used.</p>
+                      {otherSource && (
+                        <button onClick={() => aiClient?.answerWith(otherSource === 'wallet' ? 'wallet' : 'web')}
+                          className="underline underline-offset-2 text-gray-600 hover:text-gray-900">
+                          Answer with {otherSource === 'wallet' ? 'AI Wallet' : `your ${WEB_ACCOUNT_NAMES[otherSource]} account`} instead
+                        </button>
+                      )}
+                      {(aiState.status !== 'connected' || showAccountChoices) && renderAccountChoices()}
+                      {aiState.status === 'error' && <p className="text-red-600">{aiState.message}</p>}
+                      {tensorPassNoPlan && <p className="text-amber-700 leading-snug">{TENSORPASS_NO_PLAN_WARNING}</p>}
+                      <p className="text-gray-400 leading-snug">Runs on your own AI account through TensorPass AI Connect. No Creapp credits are used.</p>
                     </div>
                   )}
                 </div>
@@ -2553,12 +2864,19 @@ export default function ProjectPage() {
                             📷 Adding sample photos you&apos;ll swap for your own later
                           </span>
                         )}
+                        {ownMode && ownProgress > 0 && (
+                          <span className="block mt-1 text-[11px] text-gray-500">{ownProgress.toLocaleString()} characters written on your AI</span>
+                        )}
+                        {ownMode && ownSlow && <span className="block mt-1">{renderSlowHint()}</span>}
                       </div>
                     </div>
                   )}
                   <div ref={chatEndRef} />
                 </div>
                 <div className="border-t border-gray-100">
+                  {failure && !loading && pages.length > 0 && (
+                    <div className="px-4 pt-3">{renderFailure()}</div>
+                  )}
                   {buildPhase === 'reviewing' && showApprovalButtons && !loading && (
                     <div className="px-4 pt-3 flex gap-2">
                       <button onClick={approvePage} className="px-4 py-2 text-xs font-medium bg-gray-900 text-white rounded-lg hover:bg-gray-800">Yes, looks good</button>
