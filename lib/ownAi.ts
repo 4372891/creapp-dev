@@ -46,8 +46,11 @@ const TOKENS = { styles: 2500, plan: 3000, navFooter: 6000, page: 24000, edit: 2
 /** Rounds per step. A 24,000-token page cut every ~31 s (Firefox wallet)
  *  takes about 6; this leaves room for a few more interruptions. */
 const MAX_ROUNDS = 10
-/** Rounds in a row that bring no text before giving up. */
-const MAX_EMPTY_ROUNDS = 3
+/** After this long without a first word, tell the visitor (an AI Wallet
+ *  window may be waiting for them). A hint only: slow answers can be normal. */
+const SLOW_HINT_MS = 45_000
+/** Wait before the one retry of a request that brought nothing back. */
+const RETRY_DELAY_MS = 3_000
 /** Ignored: the visitor picks the model in their wallet. */
 const MODEL_HINT = 'claude-sonnet-5'
 
@@ -55,6 +58,32 @@ export interface RoundOptions {
   signal?: AbortSignal
   /** Called as text arrives, with the total number of characters so far. */
   onProgress?: (characters: number) => void
+  /** true after SLOW_HINT_MS without a first word in a round, false once text
+   *  arrives or the round ends. */
+  onSlow?: (slow: boolean) => void
+}
+
+/** What a failure asks of the visitor:
+ *  'limit'   — the account is out of answers, credit or plan (429, 402);
+ *  'connect' — the AI must be connected, unlocked or approved (401, 403);
+ *  'other'   — anything else: trying again may help. */
+export type OwnAiFailureKind = 'limit' | 'connect' | 'other'
+
+export function classifyOwnAiError(err: unknown): OwnAiFailureKind {
+  const status = statusOf(err)
+  if (status === 429 || status === 402) return 'limit'
+  if (status === 401 || status === 403) return 'connect'
+  return 'other'
+}
+
+/** Waits, unless the build is stopped first. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError())
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    function onAbort() { clearTimeout(timer); reject(abortError()) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function abortError(): Error {
@@ -89,11 +118,12 @@ export async function generateRounds(
   request: { system: string; userContent: string; maxTokens: number },
   opts: RoundOptions = {}
 ): Promise<{ text: string; complete: boolean }> {
-  const { signal, onProgress } = opts
+  const { signal, onProgress, onSlow } = opts
   const original: Anthropic.MessageParam = { role: 'user', content: request.userContent }
   let full = ''
-  let emptyRounds = 0
-  let lastError: unknown = null
+  // A request that brings nothing back (for example "Claude could not be
+  // reached") is tried once more after a short pause, then reported.
+  let retried = false
 
   for (let round = 1; round <= MAX_ROUNDS; round++) {
     if (signal?.aborted) throw abortError()
@@ -110,12 +140,16 @@ export async function generateRounds(
 
     let chunk = ''
     let stop: string | null = null
+    let slowTimer: ReturnType<typeof setTimeout> | undefined = onSlow
+      ? setTimeout(() => onSlow(true), SLOW_HINT_MS)
+      : undefined
     try {
       const stream = ai.messages.stream(
         { model: MODEL_HINT, max_tokens: request.maxTokens, system: request.system, messages },
         { signal }
       )
       stream.on('text', (delta) => {
+        if (slowTimer) { clearTimeout(slowTimer); slowTimer = undefined; onSlow?.(false) }
         chunk += delta
         onProgress?.(full.length + chunk.length)
       })
@@ -123,25 +157,28 @@ export async function generateRounds(
       stop = msg.stop_reason ?? 'end_turn'
     } catch (err) {
       if (signal?.aborted) throw abortError()
-      const status = statusOf(err)
-      // Not connected, declined, out of plan, bad request: another round
-      // would get the same answer, so stop here.
-      if (status !== undefined && status >= 400 && status < 500) throw err
-      // Anything else interrupted the answer: keep what arrived and continue.
-      lastError = err
+      if (!chunk) {
+        const status = statusOf(err)
+        // A refusal (out of answers, not connected, locked, declined, bad
+        // request) gets the same answer again: report it now.
+        if (status !== undefined && status >= 400 && status < 500) throw err
+        // Nothing came back for another reason: one more try after a pause.
+        if (retried) throw err
+        retried = true
+        await pause(RETRY_DELAY_MS, signal)
+        continue
+      }
+      // Cut off after some text (the Firefox wallet's ~31 s stop, a dropped
+      // connection): keep what arrived and continue from there.
+    } finally {
+      if (slowTimer) clearTimeout(slowTimer)
+      onSlow?.(false)
     }
 
+    if (chunk) retried = false
     full = joinContinuation(full, chunk)
 
     if (stop && stop !== 'max_tokens') return { text: full, complete: true }
-
-    if (chunk) emptyRounds = 0
-    else if (++emptyRounds >= MAX_EMPTY_ROUNDS) {
-      // Nothing at all came back: report the AI's own error, not a vague
-      // "incomplete" (for example "TensorPass cannot complete the request").
-      if (!full && lastError) throw lastError
-      break
-    }
   }
 
   return { text: full, complete: false }
